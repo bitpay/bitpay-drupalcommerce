@@ -27,6 +27,10 @@ function commerce_bitpay_ipn_handler($order, $transaction) {
     commerce_bitpay_log('warn', 'IPN handler called with data missing `id` field');
     return;
   }
+  if (!is_string($json['id']) || !preg_match('/^[A-Za-z0-9]+$/', $json['id'])) {
+    commerce_bitpay_log('warn', 'IPN handler called with an invalid `id` field');
+    return;
+  }
   if (!array_key_exists('url', $json)) {
     commerce_bitpay_log('warn', 'IPN handler called with data missing `url` field');
     return;
@@ -41,8 +45,37 @@ function commerce_bitpay_ipn_handler($order, $transaction) {
   else {
     $network = COMMERCE_BITPAY_MODE_LIVE;
   }
-  $invoice = commerce_bitpay_get_invoice($json['id'], $network);
-  $transaction = commerce_payment_transaction_load_multiple(array(), array('order_id' => $invoice->getOrderId()), TRUE);
+  // The order and the transaction come from the URL, which anyone can call.
+  // Only trust them after checking that they match the invoice.
+  if (empty($order) || empty($transaction)) {
+    commerce_bitpay_log('warn', 'IPN handler called without a valid order or transaction');
+    return;
+  }
+
+  // Get the invoice from the BitPay API. The status is read from the API,
+  // never from the notification body.
+  try {
+    $invoice = commerce_bitpay_get_invoice($json['id'], $network);
+  }
+  catch (\Exception $e) {
+    commerce_bitpay_log('warn', 'IPN handler could not retrieve invoice ' . $json['id'] . ': ' . $e->getMessage());
+    return;
+  }
+
+  // The invoice must belong to the order in the URL.
+  if ((string) $invoice->getOrderId() !== (string) $order->order_id) {
+    commerce_bitpay_log('warn', 'IPN rejected: invoice ' . $invoice->getId() . ' belongs to order ' . $invoice->getOrderId() . ', not to order ' . $order->order_id);
+    return;
+  }
+
+  // The transaction in the URL must be the BitPay transaction created for this
+  // order and this invoice at checkout.
+  if ($transaction->payment_method !== 'commerce_bitpay'
+    || (string) $transaction->order_id !== (string) $order->order_id
+    || (string) $transaction->remote_id !== (string) $invoice->getId()) {
+    commerce_bitpay_log('warn', 'IPN rejected: transaction ' . $transaction->transaction_id . ' does not match order ' . $order->order_id . ' and invoice ' . $invoice->getId());
+    return;
+  }
 
   // Update the order and transaction.
   switch ($invoice->getStatus()) {
